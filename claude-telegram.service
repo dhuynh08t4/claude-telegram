@@ -5,7 +5,9 @@ After=network-online.target
 [Service]
 User=ubuntu
 WorkingDirectory=/home/ubuntu/claude-telegram
-Environment=PATH=/home/ubuntu/.local/bin:/home/ubuntu/.nvm/versions/node/v22.23.1/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Server không có keyring (org.freedesktop.secrets); cần SSH_CONNECTION để agy dùng file-based token storage
+Environment="SSH_CONNECTION=127.0.0.1 0 127.0.0.1 22"
 ExecStart=/home/ubuntu/claude-telegram/.venv/bin/python bot.py
 Restart=on-failure
 RestartSec=5

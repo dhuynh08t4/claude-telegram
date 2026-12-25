@@ -354,16 +354,18 @@ HELP = (
     "<b>Claude Code / Antigravity qua Telegram</b>\n\n"
     "<b>Chọn dự án</b> (gõ ở chat chính/General, hoặc trong một topic chưa gắn dự án).\n"
     "Chat có topic: mỗi dự án một topic. Chat không có topic: /open để chuyển dự án.\n"
-    "/new &lt;tên&gt; [claude|agy] – tạo dự án mới (thư mục mới)\n"
-    "/open – chọn dự án có sẵn\n\n"
+    "/new (/n) &lt;tên&gt; [claude|agy] – tạo dự án mới (thư mục mới)\n"
+    "/open (/o) – chọn dự án có sẵn\n\n"
     "<b>Khi đã chọn dự án:</b>\n"
     "nhắn bất kỳ – gửi yêu cầu cho engine đang chọn\n"
-    "/engine [claude|agy] – đổi engine (Claude Code / Antigravity)\n"
+    "/engine (/e) [claude|agy] – đổi engine (Claude Code / Antigravity)\n"
+    "/call &lt;lệnh&gt; – gửi thẳng lệnh cho engine (vd: /call /usage)\n"
     "khi Claude xin quyền: bấm nút, hoặc nhắn lời góp ý để từ chối kèm hướng dẫn\n"
-    "/stop – dừng tác vụ đang chạy\n"
-    "/reset – bắt đầu phiên mới (quên ngữ cảnh)\n"
-    "/mode [default|acceptEdits|plan|bypassPermissions] – chế độ quyền\n"
-    "/info – thông tin topic\n"
+    "/stop (/s) – dừng tác vụ đang chạy\n"
+    "/reset (/r) – bắt đầu phiên mới (quên ngữ cảnh)\n"
+    "/mode (/m) [default|acceptEdits|plan|bypassPermissions] – chế độ quyền\n"
+    "/info (/i) – thông tin topic\n"
+    "/help (/h) – xem hướng dẫn\n"
 )
 
 
@@ -734,6 +736,59 @@ def was_stopped(context, key: str) -> bool:
     return result
 
 
+def is_empty_project(project_dir: str) -> bool:
+    """True nếu thư mục dự án chưa có tệp/thư mục nào (bỏ qua cấu hình ẩn của agent)."""
+    p = Path(project_dir)
+    try:
+        return p.is_dir() and not any(item.name not in {".claude", ".gemini"} for item in p.iterdir())
+    except OSError:
+        return False
+
+
+def with_project_dir_hint(t: dict, prompt: str) -> str:
+    """Khi dự án mới còn trống, nhắc agent tạo dự án ngay tại thư mục dự án, không tạo ở ngoài."""
+    project = t["project"]
+    if not is_empty_project(project):
+        return prompt
+    return (
+        f"[Lưu ý dự án mới]\n"
+        f"Thư mục dự án đã được tạo tại `{project}`.\n"
+        f"Hãy tạo toàn bộ mã nguồn và tệp của dự án ngay tại thư mục `{project}` "
+        f"(working directory hiện tại). KHÔNG tạo dự án ở thư mục bên ngoài "
+        f"(như `~/.gemini/antigravity-cli/scratch` hay bất kỳ đường dẫn nào khác ngoài `{project}`), "
+        f"và không tạo thêm thư mục con cùng tên dự án lồng bên trong nếu không cần thiết.\n\n"
+        f"{prompt}"
+    )
+
+
+async def cmd_call(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not authorized(update):
+        return
+    msg = update.effective_message
+    raw = re.sub(r"^/call(?:@\w+)?\s*", "", msg.text or "", count=1).strip()
+    if not raw:
+        await msg.reply_text(
+            "Dùng: <code>/call &lt;lệnh&gt;</code>\nVí dụ: <code>/call /usage</code>",
+            parse_mode=ParseMode.HTML)
+        return
+    chat_id, thread_id = update.effective_chat.id, thread_of(update)
+    key = topic_key(chat_id, thread_id)
+    if key in RUNNING:
+        t_cur = STATE["topics"].get(key)
+        eng = ENGINES[engine_of(t_cur)] if t_cur else ENGINES[DEFAULT_ENGINE]
+        await msg.reply_text(f"⏳ {eng} đang làm việc. Đợi xong hoặc /stop.")
+        return
+    t = STATE["topics"].get(key) or {
+        "project": str(PROJECTS_ROOT),
+        "engine": DEFAULT_ENGINE,
+        "mode": ENGINE_DEFAULT_MODE[DEFAULT_ENGINE],
+    }
+    if engine_of(t) == "agy":
+        await run_agy(context, chat_id, thread_id, key, t, raw)
+    else:
+        await run_claude(context, chat_id, thread_id, key, t, raw)
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not authorized(update):
         return
@@ -756,10 +811,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         else:
             await msg.reply_text(f"⏳ {ENGINES[engine_of(t)]} đang làm việc. Đợi xong hoặc /stop.")
         return
+    prompt = with_project_dir_hint(t, msg.text)
     if engine_of(t) == "agy":
-        await run_agy(context, chat_id, thread_id, key, t, msg.text)
+        await run_agy(context, chat_id, thread_id, key, t, prompt)
     else:
-        await run_claude(context, chat_id, thread_id, key, t, msg.text)
+        await run_claude(context, chat_id, thread_id, key, t, prompt)
 
 
 async def run_claude(context, chat_id: int, thread_id: int | None, key: str, t: dict, prompt: str) -> None:
@@ -856,7 +912,7 @@ def agy_mode_flags(mode: str, skip: bool) -> list[str]:
 
 async def run_agy(context, chat_id: int, thread_id: int | None, key: str, t: dict, prompt: str,
                   skip_permissions: bool = False) -> None:
-    cmd = [AGY_BIN, "-p", prompt, "--output-format", "stream-json"]
+    cmd = [AGY_BIN, "-p", prompt, "--output-format", "stream-json", "--add-dir", t["project"]]
     if t.get("agy_conversation_id"):
         cmd += ["--conversation", t["agy_conversation_id"]]
     cmd += agy_mode_flags(t.get("mode", ENGINE_DEFAULT_MODE["agy"]), skip_permissions)
@@ -932,9 +988,15 @@ async def run_agy(context, chat_id: int, thread_id: int | None, key: str, t: dic
     if result.get("conversation_id"):
         t["agy_conversation_id"] = result["conversation_id"]
         save_state()
-    text = result.get("response") or (texts[max(texts)] if texts else "") or "(Antigravity không trả lời văn bản)"
+    text = (result.get("response")
+            or (texts[max(texts)] if texts else "")
+            or result.get("error")
+            or "")
     if result.get("status") != "SUCCESS":
-        text = f"❌ {result.get('status')}: {text}\n\nNếu phiên bị hỏng, thử /reset."
+        detail = text or stderr.strip()[-2500:] or "(Antigravity không trả lời văn bản)"
+        text = f"❌ {result.get('status')}: {detail}\n\nNếu phiên bị hỏng, thử /reset."
+    elif not text:
+        text = "(Antigravity không trả lời văn bản)"
     usage = result.get("usage") or {}
     text += f"\n\n🔢 {usage.get('total_tokens', '?')} tokens · {result.get('num_turns', '?')} lượt"
     await send_long(context, chat_id, thread_id, text)
@@ -1037,6 +1099,7 @@ async def set_commands(app: Application) -> None:
         BotCommand("new", "Tạo dự án mới"),
         BotCommand("open", "Chọn dự án có sẵn"),
         BotCommand("engine", "Chọn engine (Claude / Antigravity)"),
+        BotCommand("call", "Gửi lệnh gốc cho engine (vd: /call /usage)"),
         BotCommand("mode", "Chọn chế độ quyền"),
         BotCommand("info", "Thông tin topic"),
         BotCommand("stop", "Dừng tác vụ đang chạy"),
@@ -1050,14 +1113,15 @@ def main() -> None:
         raise SystemExit("ALLOWED_USER_IDS trống: bắt buộc whitelist user ID của bạn.")
     PROJECTS_ROOT.mkdir(parents=True, exist_ok=True)
     app = Application.builder().token(TOKEN).concurrent_updates(True).post_init(set_commands).build()
-    app.add_handler(CommandHandler(["start", "help"], cmd_help))
-    app.add_handler(CommandHandler("new", cmd_new))
-    app.add_handler(CommandHandler("open", cmd_open))
-    app.add_handler(CommandHandler("info", cmd_info))
-    app.add_handler(CommandHandler("reset", cmd_reset))
-    app.add_handler(CommandHandler("mode", cmd_mode))
-    app.add_handler(CommandHandler("engine", cmd_engine))
-    app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CommandHandler(["start", "help", "h"], cmd_help))
+    app.add_handler(CommandHandler(["new", "n"], cmd_new))
+    app.add_handler(CommandHandler(["open", "o"], cmd_open))
+    app.add_handler(CommandHandler(["info", "i"], cmd_info))
+    app.add_handler(CommandHandler(["reset", "r"], cmd_reset))
+    app.add_handler(CommandHandler(["mode", "m"], cmd_mode))
+    app.add_handler(CommandHandler(["engine", "e"], cmd_engine))
+    app.add_handler(CommandHandler("call", cmd_call))
+    app.add_handler(CommandHandler(["stop", "s"], cmd_stop))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
     log.info("Projects root: %s | allowed users: %s", PROJECTS_ROOT, ALLOWED_USERS)

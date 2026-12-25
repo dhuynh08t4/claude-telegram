@@ -21,15 +21,16 @@
 
 ## Sử dụng
 - Ở General:
-  - `/new`: Tạo thư mục mới + topic mới (hỗ trợ nhập tên và chọn engine Claude / Antigravity qua nút bấm).
-  - `/open`: Chọn dự án có sẵn theo danh sách phân trang → gắn vào topic.
+  - `/new` (`/n`): Tạo thư mục mới + topic mới (hỗ trợ nhập tên và chọn engine Claude / Antigravity qua nút bấm).
+  - `/open` (`/o`): Chọn dự án có sẵn theo danh sách phân trang → gắn vào topic.
 - Trong topic:
   - Nhắn tin yêu cầu bình thường, bot sẽ thực thi agent trong thư mục dự án và gửi kết quả về.
-  - `/engine`: Chuyển đổi qua lại giữa engine Claude Code và Antigravity.
-  - `/mode`: Đổi chế độ quyền (`default`, `acceptEdits`, `plan`, `bypassPermissions`).
-  - `/stop`: Dừng tác vụ đang chạy.
-  - `/reset`: Bắt đầu phiên làm việc mới (giữ nguyên dự án).
-  - `/info`: Xem thông tin topic hiện tại.
+  - `/engine` (`/e`): Chuyển đổi qua lại giữa engine Claude Code và Antigravity.
+  - `/mode` (`/m`): Đổi chế độ quyền (`default`, `acceptEdits`, `plan`, `bypassPermissions`).
+  - `/stop` (`/s`): Dừng tác vụ đang chạy.
+  - `/reset` (`/r`): Bắt đầu phiên làm việc mới (giữ nguyên dự án).
+  - `/info` (`/i`): Xem thông tin topic hiện tại.
+  - `/help` (`/h`): Xem hướng dẫn.
 
 ## Duyệt quyền
 Khi agent cần chạy lệnh shell hoặc sửa file chưa có quyền, bot gửi tin nhắn 🔐 kèm các nút:
