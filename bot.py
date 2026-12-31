@@ -7,6 +7,8 @@ import logging
 import os
 import re
 import secrets
+import shlex
+import signal
 import time
 from pathlib import Path
 
@@ -51,12 +53,27 @@ load_env(BASE_DIR / ".env")
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 ALLOWED_USERS = {int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x}
+def parse_allowed_roots(raw: str, projects_root: Path) -> list[Path]:
+    roots: list[Path] = []
+    for item in [str(projects_root), *raw.split(",")]:
+        item = item.strip()
+        if not item:
+            continue
+        p = Path(item).expanduser().resolve()
+        if p not in roots:
+            roots.append(p)
+    return roots
+
+
 PROJECTS_ROOT = Path(os.environ.get("PROJECTS_ROOT", str(Path.home() / "projects"))).expanduser().resolve()
+ALLOWED_ROOTS = parse_allowed_roots(os.environ.get("ALLOWED_ROOTS", ""), PROJECTS_ROOT)
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN") or None  # None = dùng bản claude đi kèm SDK
 DEFAULT_MODE = os.environ.get("CLAUDE_PERMISSION_MODE", "acceptEdits")
 # Tách "Bash(git:*), Read Bash(npm run test)" thành từng rule, giữ nguyên khoảng trắng trong ngoặc
 ALLOWED_TOOLS = re.findall(r"[^\s,()]+(?:\([^)]*\))?", os.environ.get("CLAUDE_ALLOWED_TOOLS", ""))
 APPROVAL_TIMEOUT = int(os.environ.get("APPROVAL_TIMEOUT_SECONDS", "900"))
+CMD_TIMEOUT = int(os.environ.get("CMD_TIMEOUT_SECONDS", "120"))
+CMD_OUTPUT_LIMIT = 12000
 AGY_BIN = os.environ.get("AGY_BIN", "agy")
 AGY_SETTINGS = Path(os.environ.get("AGY_SETTINGS",
                                    str(Path.home() / ".gemini/antigravity-cli/settings.json"))).expanduser()
@@ -143,7 +160,18 @@ class AgyRun:
         self.proc.terminate()
 
 
-RUNNING: dict[str, ClaudeRun | AgyRun] = {}
+class CmdRun:
+    def __init__(self, proc: asyncio.subprocess.Process):
+        self.proc = proc
+
+    async def stop(self) -> None:
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+RUNNING: dict[str, ClaudeRun | AgyRun | CmdRun] = {}
 # token -> {"key", "future", "suggestions", "message"}
 PENDING: dict[str, dict] = {}
 
@@ -211,7 +239,104 @@ async def send_long(context, chat_id: int, thread_id: int | None, text: str) -> 
             await context.bot.send_message(chat_id, chunk, message_thread_id=thread_id)
 
 
+async def send_pre(context, chat_id: int, thread_id: int | None, text: str) -> None:
+    """Gửi output thuần dạng <pre><code>, chia đoạn để không vượt giới hạn Telegram."""
+    chunks, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > 3000:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(line[:3000])
+            line = line[3000:]
+        if len(cur) + len(line) > 3000:
+            chunks.append(cur)
+            cur = ""
+        cur += line
+    if cur:
+        chunks.append(cur)
+    for chunk in chunks or ["(không có output)"]:
+        body = f"<pre><code>{html.escape(chunk)}</code></pre>"
+        try:
+            if len(body) <= 4096:
+                await context.bot.send_message(chat_id, body, message_thread_id=thread_id,
+                                               parse_mode=ParseMode.HTML)
+                continue
+        except BadRequest:
+            pass
+        await context.bot.send_message(chat_id, chunk[:TG_LIMIT], message_thread_id=thread_id)
+
+
+def strip_backticks(raw: str) -> str:
+    """Bỏ cặp backtick bọc ngoài: `cmd` hoặc ```[lang]\\ncmd\\n```."""
+    s = raw.strip()
+    if s.startswith("```") and s.endswith("```") and len(s) >= 6:
+        inner = re.sub(r"^```[^\n`]*\n?", "", s, count=1)
+        return inner[:-3].strip()
+    if s.startswith("`") and s.endswith("`") and len(s) >= 2 and s.count("`") == 2:
+        return s[1:-1].strip()
+    return s
+
+
 # ---------- Danh sách dự án ----------
+
+def is_allowed_path(path: Path) -> bool:
+    return any(path.is_relative_to(root) for root in ALLOWED_ROOTS)
+
+
+def resolve_project_path(raw_path: str) -> Path:
+    p = Path(raw_path).expanduser()
+    if not p.is_absolute():
+        p = PROJECTS_ROOT / p
+    return p.resolve()
+
+
+def parse_path_args(raw: str, cmd: str = "open",
+                    require_valid_engine: bool = False) -> tuple[str | None, str | None, str | None]:
+    """Tách [-o] <đường-dẫn> [claude|agy]. Trả về (path_str, engine, error)."""
+    usage = f"Dùng: <code>/{cmd} [-o] &lt;đường-dẫn&gt; [claude|agy]</code>"
+    s = raw.strip()
+    if s == "-o":
+        return None, None, usage
+    if s.startswith(("-o ", "-o\t")):
+        s = s[2:].strip()
+    if not s:
+        return None, None, usage
+
+    # Nếu đường dẫn được bọc trong dấu nháy ("..." hoặc '...'), dùng shlex
+    if s[0] in ('"', "'"):
+        try:
+            parts = shlex.split(s)
+        except ValueError as e:
+            return None, None, f"Lỗi cú pháp đường dẫn: {html.escape(str(e))}"
+        if len(parts) == 1:
+            return parts[0], None, None
+        if len(parts) == 2 and parts[1].lower() in ENGINES:
+            return parts[0], parts[1].lower(), None
+        return None, None, f"Dùng: <code>/{cmd} [-o] \"&lt;đường-dẫn&gt;\" [claude|agy]</code>"
+
+    # Không có dấu nháy: tách token cuối nếu là tên engine hợp lệ (trừ khi /open cả chuỗi là thư mục hợp lệ có thật)
+    m = re.match(r"^(.*\S)\s+(\S+)$", s)
+    if m:
+        last = m.group(2).lower()
+        if last in ENGINES:
+            if not require_valid_engine:
+                full = resolve_project_path(s)
+                if is_allowed_path(full) and full.is_dir():
+                    return s, None, None
+            return m.group(1), last, None
+        if require_valid_engine:
+            return None, None, (
+                "Engine chỉ có: claude hoặc agy.\n"
+                "Nếu đường dẫn có khoảng trắng, hãy bọc trong dấu nháy: "
+                f"<code>/{cmd} [-o] \"&lt;đường-dẫn&gt;\" [claude|agy]</code>"
+            )
+    return s, None, None
+
+
+def format_project_label(project: Path) -> str:
+    return project.name if project.parent == PROJECTS_ROOT else str(project)
+
 
 def list_projects() -> list[Path]:
     if not PROJECTS_ROOT.is_dir():
@@ -354,12 +479,13 @@ HELP = (
     "<b>Claude Code / Antigravity qua Telegram</b>\n\n"
     "<b>Chọn dự án</b> (gõ ở chat chính/General, hoặc trong một topic chưa gắn dự án).\n"
     "Chat có topic: mỗi dự án một topic. Chat không có topic: /open để chuyển dự án.\n"
-    "/new (/n) &lt;tên&gt; [claude|agy] – tạo dự án mới (thư mục mới)\n"
-    "/open (/o) – chọn dự án có sẵn\n\n"
+    "/new (/n) [-o] &lt;tên|đường-dẫn&gt; [claude|agy] – tạo dự án mới (thư mục mới)\n"
+    "/open (/o) [[-o] &lt;đường-dẫn&gt; [claude|agy]] – chọn dự án hoặc mở thư mục tùy chỉnh\n\n"
     "<b>Khi đã chọn dự án:</b>\n"
     "nhắn bất kỳ – gửi yêu cầu cho engine đang chọn\n"
     "/engine (/e) [claude|agy] – đổi engine (Claude Code / Antigravity)\n"
     "/call &lt;lệnh&gt; – gửi thẳng lệnh cho engine (vd: /call /usage)\n"
+    "/cmd &lt;lệnh&gt; – chạy lệnh shell trực tiếp trên server (vd: /cmd ls -lah)\n"
     "khi Claude xin quyền: bấm nút, hoặc nhắn lời góp ý để từ chối kèm hướng dẫn\n"
     "/stop (/s) – dừng tác vụ đang chạy\n"
     "/reset (/r) – bắt đầu phiên mới (quên ngữ cảnh)\n"
@@ -380,44 +506,81 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     msg = update.effective_message
     key = topic_key(update.effective_chat.id, thread_of(update))
-    if not context.args:
-        # Hỏi tên: tin nhắn kế tiếp của user này trong topic này là tên dự án
+    raw = re.sub(r"^/(?:new|n)(?:@\w+)?\s*", "", msg.text or "", count=1).strip()
+    if not raw:
+        # Hỏi tên: tin nhắn kế tiếp của user này trong topic này là tên hoặc đường dẫn dự án
         context.bot_data.setdefault("await_new", {})[key] = update.effective_user.id
-        await msg.reply_text("📝 Nhập tên dự án mới (chữ, số, . _ -):",
+        await msg.reply_text("📝 Nhập tên dự án mới hoặc <code>[-o] &lt;đường-dẫn&gt; [claude|agy]</code>:",
+                             parse_mode=ParseMode.HTML,
                              reply_markup=ForceReply(selective=True, input_field_placeholder="ten-du-an"))
         return
     context.bot_data.get("await_new", {}).pop(key, None)
-    engine = context.args[1].lower() if len(context.args) > 1 else None
-    if engine and engine not in ENGINES:
-        await msg.reply_text("Engine chỉ có: claude hoặc agy.")
+    await handle_new_input(context, msg, update.effective_chat.id, thread_of(update), raw)
+
+
+async def handle_new_input(context, msg, chat_id: int, thread_id: int | None, raw: str) -> None:
+    path_str, engine, err = parse_path_args(raw, cmd="new", require_valid_engine=True)
+    if err:
+        await msg.reply_text(err, parse_mode=ParseMode.HTML)
         return
-    await new_project_step(context, msg, update.effective_chat.id, thread_of(update), context.args[0], engine)
+    s = raw.strip()
+    is_custom = s.startswith(("-o ", "-o\t")) or path_str.startswith(("~", "/")) or "/" in path_str
+    if is_custom:
+        project = resolve_project_path(path_str)
+        if not is_allowed_path(project):
+            roots = ", ".join(f"<code>{html.escape(str(r))}</code>" for r in ALLOWED_ROOTS)
+            await msg.reply_text(f"⛔ Đường dẫn nằm ngoài thư mục cho phép.\nALLOWED_ROOTS: {roots}",
+                                 parse_mode=ParseMode.HTML)
+            return
+        if project in ALLOWED_ROOTS:
+            await msg.reply_text(
+                f"Không thể tạo trực tiếp thư mục gốc <code>{html.escape(str(project))}</code>. Hãy thêm tên thư mục con.",
+                parse_mode=ParseMode.HTML)
+            return
+    else:
+        if not PROJECT_NAME_RE.match(path_str):
+            await msg.reply_text("Tên chỉ gồm chữ, số, . _ - (tối đa 64 ký tự). Gõ /new để thử lại.")
+            return
+        project = (PROJECTS_ROOT / path_str).resolve()
+    await new_project_step(context, msg, chat_id, thread_id, project, engine)
 
 
-async def new_project_step(context, msg, chat_id: int, thread_id: int | None, name: str,
+async def new_project_step(context, msg, chat_id: int, thread_id: int | None, project: Path,
                            engine: str | None) -> None:
-    """Kiểm tra tên; chưa có engine thì hiện nút chọn engine, có rồi thì tạo dự án."""
-    if not PROJECT_NAME_RE.match(name):
-        await msg.reply_text("Tên chỉ gồm chữ, số, . _ - (tối đa 64 ký tự). Gõ /new để thử lại.")
-        return
-    if (PROJECTS_ROOT / name).exists():
-        await msg.reply_text(f"Dự án '{name}' đã tồn tại, dùng /open để chọn.")
+    """Kiểm tra đường dẫn; chưa có engine thì hiện nút chọn engine, có rồi thì tạo dự án."""
+    label = format_project_label(project)
+    if project.exists():
+        await msg.reply_text(
+            f"Dự án <code>{html.escape(label)}</code> đã tồn tại, dùng /open để chọn.",
+            parse_mode=ParseMode.HTML)
         return
     if engine is None:
         token = secrets.token_hex(4)
-        context.bot_data.setdefault("new_names", {})[token] = name
-        await msg.reply_text(f"Chọn engine cho dự án <code>{html.escape(name)}</code>:",
+        context.bot_data.setdefault("new_names", {})[token] = str(project)
+        await msg.reply_text(f"Chọn engine cho dự án <code>{html.escape(label)}</code>:",
                              parse_mode=ParseMode.HTML, reply_markup=engine_keyboard(None, "newengine", token))
         return
-    await create_project(context, msg, chat_id, thread_id, name, engine)
+    await create_project(context, msg, chat_id, thread_id, project, engine)
 
 
-async def create_project(context, msg, chat_id: int, thread_id: int | None, name: str, engine: str) -> None:
-    project = PROJECTS_ROOT / name
-    if project.exists():
-        await msg.reply_text(f"Dự án '{name}' đã tồn tại, dùng /open để chọn.")
+async def create_project(context, msg, chat_id: int, thread_id: int | None, project: Path, engine: str) -> None:
+    project = project.resolve()
+    label = format_project_label(project)
+    if not is_allowed_path(project) or project in ALLOWED_ROOTS:
+        roots = ", ".join(f"<code>{html.escape(str(r))}</code>" for r in ALLOWED_ROOTS)
+        await msg.reply_text(f"⛔ Đường dẫn không hợp lệ.\nALLOWED_ROOTS: {roots}", parse_mode=ParseMode.HTML)
         return
-    project.mkdir(parents=True)
+    if project.exists():
+        await msg.reply_text(
+            f"Dự án <code>{html.escape(label)}</code> đã tồn tại, dùng /open để chọn.",
+            parse_mode=ParseMode.HTML)
+        return
+    try:
+        project.mkdir(parents=True)
+    except OSError as e:
+        await msg.reply_text(f"❌ Không tạo được thư mục <code>{html.escape(str(project))}</code>: {e}",
+                             parse_mode=ParseMode.HTML)
+        return
     try:
         await bind_project(context, chat_id, thread_id, project, engine)
     except BadRequest as e:
@@ -427,12 +590,43 @@ async def create_project(context, msg, chat_id: int, thread_id: int | None, name
 async def cmd_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not authorized(update):
         return
-    kb = projects_keyboard(context, 0)
-    if kb is None:
-        await update.effective_message.reply_text(f"Chưa có dự án nào trong {PROJECTS_ROOT}. Dùng /new <tên>.")
+    msg = update.effective_message
+    raw = re.sub(r"^/(?:open|o)(?:@\w+)?\s*", "", msg.text or "", count=1).strip()
+    if not raw:
+        kb = projects_keyboard(context, 0)
+        if kb is None:
+            await msg.reply_text(
+                f"Chưa có dự án nào trong {PROJECTS_ROOT}. "
+                "Dùng /new <tên> hoặc /open [-o] <đường-dẫn> [claude|agy].")
+            return
+        await msg.reply_text(
+            f"Chọn dự án trong <code>{html.escape(str(PROJECTS_ROOT))}</code>:\n"
+            "<i>Hoặc mở tùy chỉnh: <code>/open [-o] &lt;đường-dẫn&gt; [claude|agy]</code></i>",
+            reply_markup=kb, parse_mode=ParseMode.HTML)
         return
-    await update.effective_message.reply_text(f"Chọn dự án trong <code>{html.escape(str(PROJECTS_ROOT))}</code>:",
-                                              reply_markup=kb, parse_mode=ParseMode.HTML)
+
+    path_str, engine, err = parse_path_args(raw, cmd="open")
+    if err:
+        await msg.reply_text(err, parse_mode=ParseMode.HTML)
+        return
+    project = resolve_project_path(path_str)
+    if not is_allowed_path(project):
+        roots = ", ".join(f"<code>{html.escape(str(r))}</code>" for r in ALLOWED_ROOTS)
+        await msg.reply_text(f"⛔ Đường dẫn nằm ngoài thư mục cho phép.\nALLOWED_ROOTS: {roots}",
+                             parse_mode=ParseMode.HTML)
+        return
+    if not project.is_dir():
+        await msg.reply_text(f"Không tìm thấy thư mục: <code>{html.escape(str(project))}</code>",
+                             parse_mode=ParseMode.HTML)
+        return
+    try:
+        thread_id = thread_of(update)
+        new_thread = await bind_project(context, update.effective_chat.id, thread_id, project, engine)
+        if new_thread is not None and new_thread != thread_id:
+            await msg.reply_text(f"Đã mở <code>{html.escape(str(project))}</code> → xem topic mới.",
+                                 parse_mode=ParseMode.HTML)
+    except BadRequest as e:
+        await msg.reply_text(f"Không tạo được topic: {e.message}\n" + TOPIC_HINT)
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -474,14 +668,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     if action == "newengine":
         token, _, engine = arg.partition(":")
-        name = context.bot_data.get("new_names", {}).pop(token, None)
-        if not name or engine not in ENGINES:
+        stored = context.bot_data.get("new_names", {}).pop(token, None)
+        if not stored or engine not in ENGINES:
             await query.answer("Lựa chọn đã cũ, gõ /new lại.", show_alert=True)
             return
+        project = Path(stored)
         await query.answer()
-        await query.edit_message_text(f"Tạo dự án {name} với {ENGINES[engine]}...")
+        await query.edit_message_text(f"Tạo dự án {format_project_label(project)} với {ENGINES[engine]}...")
         thread_id = query.message.message_thread_id if query.message.is_topic_message else None
-        await create_project(context, query.message, query.message.chat.id, thread_id, name, engine)
+        await create_project(context, query.message, query.message.chat.id, thread_id, project, engine)
         return
     if action == "page":
         await query.answer()
@@ -489,15 +684,16 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     if action == "open":
         path = context.bot_data.get("picks", {}).get(arg)
-        if not path or not Path(path).is_dir():
+        target = Path(path).resolve() if path else None
+        if not target or not is_allowed_path(target) or not target.is_dir():
             await query.answer("Danh sách đã cũ, gõ /open lại.", show_alert=True)
             return
         await query.answer()
         try:
             new_thread = await bind_project(context, query.message.chat.id,
                                             query.message.message_thread_id if query.message.is_topic_message else None,
-                                            Path(path))
-            await query.edit_message_text(f"Đã mở {Path(path).name}" +
+                                            target)
+            await query.edit_message_text(f"Đã mở {target.name}" +
                                           ("" if new_thread is None else " → xem topic mới."))
         except BadRequest as e:
             await query.edit_message_text(f"Không tạo được topic: {e.message}\n" +
@@ -789,6 +985,99 @@ async def cmd_call(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await run_claude(context, chat_id, thread_id, key, t, raw)
 
 
+async def cmd_shell(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not authorized(update):
+        return
+    msg = update.effective_message
+    raw = re.sub(r"^/cmd(?:@\w+)?\s*", "", msg.text or "", count=1).strip()
+    command = strip_backticks(raw)
+    if not command:
+        await msg.reply_text(
+            "Dùng: <code>/cmd &lt;lệnh&gt;</code>\nVí dụ: <code>/cmd ls -lah</code>",
+            parse_mode=ParseMode.HTML)
+        return
+    chat_id, thread_id = update.effective_chat.id, thread_of(update)
+    key = topic_key(chat_id, thread_id)
+    if key in RUNNING:
+        await msg.reply_text("⏳ Đang có tác vụ chạy. Đợi xong hoặc /stop.")
+        return
+    t = STATE["topics"].get(key)
+    cwd = t["project"] if t else str(PROJECTS_ROOT)
+    if not Path(cwd).is_dir():
+        await msg.reply_text(f"Không tìm thấy thư mục làm việc: <code>{html.escape(cwd)}</code>",
+                             parse_mode=ParseMode.HTML)
+        return
+
+    status = await msg.reply_text(
+        f"⏳ <code>{html.escape(command[:300])}</code>\n📂 <code>{html.escape(cwd)}</code>",
+        parse_mode=ParseMode.HTML)
+    started = time.monotonic()
+    try:
+        proc = await asyncio.create_subprocess_shell(
+            command, cwd=cwd, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=True)
+    except OSError as e:
+        await status.edit_text(f"❌ Không chạy được lệnh: {e}")
+        return
+
+    RUNNING[key] = CmdRun(proc)
+    timed_out = False
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=CMD_TIMEOUT)
+    except asyncio.TimeoutError:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+        stdout_b, stderr_b = b"", b""
+    finally:
+        RUNNING.pop(key, None)
+
+    elapsed = time.monotonic() - started
+    stopped = was_stopped(context, key)
+    if stopped:
+        header = f"⏹ Đã dừng sau {elapsed:.1f}s"
+    elif timed_out:
+        header = f"⌛ Quá thời gian ({CMD_TIMEOUT}s)"
+    elif proc.returncode == 0:
+        header = f"✅ Xong ({elapsed:.1f}s, exit 0)"
+    else:
+        header = f"❌ Lỗi ({elapsed:.1f}s, exit {proc.returncode})"
+    try:
+        await status.edit_text(
+            f"{header}\n$ <code>{html.escape(command[:300])}</code>\n📂 <code>{html.escape(cwd)}</code>",
+            parse_mode=ParseMode.HTML)
+    except BadRequest:
+        pass
+
+    if stopped or timed_out:
+        return
+    stdout = stdout_b.decode(errors="replace")
+    stderr = stderr_b.decode(errors="replace")
+    parts = []
+    if stdout:
+        parts.append(stdout.rstrip("\n"))
+    if stderr:
+        parts.append("[stderr]\n" + stderr.rstrip("\n"))
+    output = "\n\n".join(parts)
+    if not output:
+        await context.bot.send_message(chat_id, "(không có output)", message_thread_id=thread_id)
+        return
+    if len(output) > CMD_OUTPUT_LIMIT:
+        output = f"...(đã cắt {len(output) - CMD_OUTPUT_LIMIT} ký tự đầu)...\n" + output[-CMD_OUTPUT_LIMIT:]
+    await send_pre(context, chat_id, thread_id, output)
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not authorized(update):
         return
@@ -798,7 +1087,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     awaiting = context.bot_data.get("await_new", {})
     if awaiting.get(key) == update.effective_user.id and key not in RUNNING:
         del awaiting[key]
-        await new_project_step(context, msg, chat_id, thread_id, msg.text.strip(), None)
+        await handle_new_input(context, msg, chat_id, thread_id, msg.text.strip())
         return
     t = STATE["topics"].get(key)
     if not t:
@@ -1096,10 +1385,11 @@ async def on_agy_permission(query, context, arg: str) -> None:
 async def set_commands(app: Application) -> None:
     """Đăng ký menu lệnh để gõ "/" là Telegram hiện gợi ý."""
     await app.bot.set_my_commands([
-        BotCommand("new", "Tạo dự án mới"),
-        BotCommand("open", "Chọn dự án có sẵn"),
+        BotCommand("new", "Tạo dự án hoặc /new [-o] <path> [claude|agy]"),
+        BotCommand("open", "Chọn dự án hoặc /open [-o] <path> [claude|agy]"),
         BotCommand("engine", "Chọn engine (Claude / Antigravity)"),
         BotCommand("call", "Gửi lệnh gốc cho engine (vd: /call /usage)"),
+        BotCommand("cmd", "Chạy lệnh shell trực tiếp (vd: /cmd ls -lah)"),
         BotCommand("mode", "Chọn chế độ quyền"),
         BotCommand("info", "Thông tin topic"),
         BotCommand("stop", "Dừng tác vụ đang chạy"),
@@ -1121,10 +1411,12 @@ def main() -> None:
     app.add_handler(CommandHandler(["mode", "m"], cmd_mode))
     app.add_handler(CommandHandler(["engine", "e"], cmd_engine))
     app.add_handler(CommandHandler("call", cmd_call))
+    app.add_handler(CommandHandler("cmd", cmd_shell))
     app.add_handler(CommandHandler(["stop", "s"], cmd_stop))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
-    log.info("Projects root: %s | allowed users: %s", PROJECTS_ROOT, ALLOWED_USERS)
+    log.info("Projects root: %s | allowed roots: %s | allowed users: %s",
+             PROJECTS_ROOT, [str(r) for r in ALLOWED_ROOTS], ALLOWED_USERS)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
